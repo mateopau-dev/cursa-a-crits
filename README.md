@@ -31,6 +31,7 @@ Joc de curses en 3D per a **2–4 jugadors amb un sol mòbil**. Cada jugador es 
 - Un sol fitxer: [`index.html`](index.html). Sense build ni dependències locals.
 - 3D: [three.js 0.149](https://threejs.org) des de jsDelivr.
 - Càmera: `getUserMedia` (frontal per defecte), retall de 256×256 com a textura del disc de la cara.
+- Pista: corba (`CatmullRomCurve3`) amb carrils, públic i arbres al voltant. Càmera aèria que s'eleva per enquadrar sempre tots els corredors (i els fa més grans quan s'allunya).
 - Física: cada encert = impuls que decau exponencialment; distància per encert = pista / encerts necessaris (12 / 20 / 32).
 - Desat: noms, paraules, cares i gravacions (només els coeficients, mai l'àudio) es guarden al `localStorage` del navegador.
 - Requereix **https** (GitHub Pages ja ho és) per accedir al micro i a la càmera.

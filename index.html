@@ -737,11 +737,11 @@ function initGL(){
   renderer.setPixelRatio(Math.min(2,window.devicePixelRatio||1));
   renderer.shadowMap.enabled=true; renderer.shadowMap.type=T.PCFSoftShadowMap;
   renderer.outputEncoding=T.sRGBEncoding;
-  scene=new T.Scene(); scene.background=new T.Color("#8fd3ff"); scene.fog=new T.Fog("#bfe6ff",40,110);
-  camera=new T.PerspectiveCamera(48,1,.1,300);
+  scene=new T.Scene(); scene.background=new T.Color("#8fd3ff"); 
+  camera=new T.PerspectiveCamera(48,1,.5,1200);
   scene.add(new T.HemisphereLight("#ffffff","#5a8f3c",.85));
   sun=new T.DirectionalLight("#fff4dd",1.0); sun.position.set(10,25,18); sun.castShadow=true;
-  sun.shadow.mapSize.set(1024,1024); Object.assign(sun.shadow.camera,{left:-22,right:22,top:22,bottom:-22,near:1,far:80});
+  sun.shadow.mapSize.set(2048,2048); sun.shadow.bias=-.0015; sun.shadow.normalBias=.08; Object.assign(sun.shadow.camera,{left:-34,right:34,top:34,bottom:-34,near:1,far:140});
   scene.add(sun); scene.add(sun.target);
   clock=new T.Clock();
   buildWorld();
@@ -752,44 +752,83 @@ function resize(){ if(!renderer) return; const w=innerWidth,h=innerHeight; rende
 function canvasTex(w,h,draw){ const c=document.createElement("canvas"); c.width=w; c.height=h; draw(c.getContext("2d"),w,h); const t=new T.CanvasTexture(c); t.encoding=T.sRGBEncoding; t.anisotropy=4; return t; }
 const std = (color,opts={}) => new T.MeshStandardMaterial(Object.assign({color,roughness:.65,metalness:0},opts));
 
+/* ---------- winding track: progress f in [0,1] maps onto a curve ---------- */
+const TRACK_PTS=[[0,0],[24,0],[42,-7],[49,-24],[40,-40],[20,-43],[6,-55],[10,-73],[30,-82],[52,-76]];
+let curve=null, Lw=1;
+const _p=T?new T.Vector3():null, _t=T?new T.Vector3():null;
+function trackAt(f,out,tan){
+  if(f<0){ curve.getPointAt(0,out); curve.getTangentAt(0,tan); out.addScaledVector(tan,f*Lw); }
+  else if(f>1){ curve.getPointAt(1,out); curve.getTangentAt(1,tan); out.addScaledVector(tan,(f-1)*Lw); }
+  else { curve.getPointAt(f,out); curve.getTangentAt(f,tan); }
+  tan.y=0; tan.normalize(); return out;
+}
+// lateral offset: positive = right-hand side when running
+const sideX=(tan,off)=>-tan.z*off, sideZ=(tan,off)=>tan.x*off;
+function makeRibbon(fa,fb,offA,offB,y,mat,steps){
+  const pos=[],uv=[],idx=[];
+  for(let k=0;k<=steps;k++){ const f=fa+(fb-fa)*k/steps; trackAt(f,_p,_t);
+    pos.push(_p.x+sideX(_t,offA),y,_p.z+sideZ(_t,offA), _p.x+sideX(_t,offB),y,_p.z+sideZ(_t,offB));
+    uv.push(0,k/steps,1,k/steps);
+    if(k<steps){ const a=k*2; idx.push(a,a+2,a+1, a+1,a+2,a+3); } }
+  const g=new T.BufferGeometry(); g.setAttribute("position",new T.Float32BufferAttribute(pos,3)); g.setAttribute("uv",new T.Float32BufferAttribute(uv,2)); g.setIndex(idx); g.computeVertexNormals();
+  // make sure the ribbon faces up
+  const n=g.attributes.normal; if(n.getY(0)<0){ idx.reverse(); g.setIndex(idx); g.computeVertexNormals(); }
+  const m=new T.Mesh(g,mat); m.receiveShadow=true; return m;
+}
+const SAMPLES=[];
+function clearOfTrack(x,z,minD){ for(const q of SAMPLES){ const dx=q.x-x, dz=q.z-z; if(dx*dx+dz*dz<minD*minD) return false; } return true; }
+
 function buildWorld(){
   world=new T.Group(); scene.add(world);
-  const grass=new T.Mesh(new T.PlaneGeometry(400,200),std("#55b947")); grass.rotation.x=-Math.PI/2; grass.receiveShadow=true; world.add(grass);
-  const tw=4*LANE+1.2;
-  const track=new T.Mesh(new T.PlaneGeometry(L+60,tw),std("#e2553f",{roughness:.9})); track.rotation.x=-Math.PI/2; track.position.set(L/2+10,.01,0); track.receiveShadow=true; world.add(track);
-  const white=new T.MeshBasicMaterial({color:"#ffffff"});
-  for(let k=0;k<=4;k++){ const z=-2*LANE+k*LANE; const ln=new T.Mesh(new T.PlaneGeometry(L+60,.08),white); ln.rotation.x=-Math.PI/2; ln.position.set(L/2+10,.02,z); world.add(ln); }
-  const start=new T.Mesh(new T.PlaneGeometry(.25,tw),white); start.rotation.x=-Math.PI/2; start.position.set(0,.02,0); world.add(start);
-  const checker=canvasTex(64,256,(g,w,h)=>{ const s=16; for(let y=0;y<h/s;y++) for(let x=0;x<w/s;x++){ g.fillStyle=(x+y)%2?"#111":"#fff"; g.fillRect(x*s,y*s,s,s);} });
-  const fin=new T.Mesh(new T.PlaneGeometry(1,tw),new T.MeshBasicMaterial({map:checker})); fin.rotation.x=-Math.PI/2; fin.position.set(L,.03,0); world.add(fin);
+  curve=new T.CatmullRomCurve3(TRACK_PTS.map(([x,z])=>new T.Vector3(x,0,z)),false,"centripetal");
+  Lw=curve.getLength();
+  for(let k=-10;k<=210;k++){ SAMPLES.push(trackAt(k/200,new T.Vector3(),new T.Vector3()).clone()); }
+  const box=new T.Box3().setFromPoints(SAMPLES), ctr=box.getCenter(new T.Vector3());
+  world.userData.center=ctr;
+  const grass=new T.Mesh(new T.PlaneGeometry(1600,1600),std("#55b947")); grass.rotation.x=-Math.PI/2; grass.position.set(ctr.x,0,ctr.z); grass.receiveShadow=true; world.add(grass);
+  const tw=4*LANE+1.2, ext=12/Lw;
+  // infield stripes for a sense of speed from above
+  const po=(m,u)=>Object.assign(m,{polygonOffset:true,polygonOffsetFactor:-u,polygonOffsetUnits:-u*4});
+  world.add(makeRibbon(-ext,1+ext*2,-tw/2-.8,tw/2+.8,.03,po(std("#f3e3c3",{roughness:1}),1),260));
+  world.add(makeRibbon(-ext,1+ext*2,-tw/2,tw/2,.06,po(std("#e2553f",{roughness:.9}),2),260));
+  const white=po(new T.MeshBasicMaterial({color:"#ffffff"}),3);
+  for(let k=0;k<=4;k++){ const o=-2*LANE+k*LANE; world.add(makeRibbon(-ext,1+ext*2,o-.06,o+.06,.09,white,260)); }
+  const d1=.3/Lw; world.add(makeRibbon(-d1,d1,-tw/2,tw/2,.1,white,2));
+  const checker=canvasTex(256,64,(g,w,h)=>{ const s=16; for(let y=0;y<h/s;y++) for(let x=0;x<w/s;x++){ g.fillStyle=(x+y)%2?"#111":"#fff"; g.fillRect(x*s,y*s,s,s);} });
+  const d2=.8/Lw; world.add(makeRibbon(1-d2,1+d2,-tw/2,tw/2,.11,po(new T.MeshBasicMaterial({map:checker}),4),2));
   // finish arch
-  const poleM=std("#ffffff"); [-tw/2-.3,tw/2+.3].forEach(z=>{ const p=new T.Mesh(new T.CylinderGeometry(.15,.15,5,10),poleM); p.position.set(L,2.5,z); p.castShadow=true; world.add(p); });
+  trackAt(1,_p,_t); const fin=_p.clone(), ft=_t.clone(); world.userData.finish=fin;
+  const poleM=std("#ffffff"); [-1,1].forEach(s=>{ const o=s*(tw/2+.3); const p=new T.Mesh(new T.CylinderGeometry(.18,.18,5,10),poleM); p.position.set(fin.x+sideX(ft,o),2.5,fin.z+sideZ(ft,o)); p.castShadow=true; world.add(p); });
   const banner=canvasTex(1024,160,(g,w,h)=>{ g.fillStyle="#18213a"; g.fillRect(0,0,w,h); g.fillStyle="#ffb627"; g.font="bold 110px 'Arial Black',Impact,sans-serif"; g.textAlign="center"; g.textBaseline="middle"; g.fillText("META",w/2,h/2+6); });
-  const banP=new T.Mesh(new T.PlaneGeometry(tw+.6,1.1),new T.MeshBasicMaterial({map:banner,side:T.DoubleSide})); banP.position.set(L,4.6,0); banP.rotation.y=-Math.PI/2; world.add(banP);
+  const banP=new T.Mesh(new T.PlaneGeometry(tw+.6,1.4),new T.MeshBasicMaterial({map:banner,side:T.DoubleSide})); banP.position.set(fin.x,4.6,fin.z); banP.rotation.order="YXZ"; banP.rotation.y=Math.atan2(-ft.x,-ft.z); banP.rotation.x=-.55; world.add(banP);
+  // start arch label on the ground
+  const startTx=canvasTex(512,128,(g,w,h)=>{ g.fillStyle="#fff"; g.font="bold 90px 'Arial Black',Impact,sans-serif"; g.textAlign="center"; g.textBaseline="middle"; g.fillText("SORTIDA",w/2,h/2+4); });
+  const d3=2.2/Lw; world.add(makeRibbon(-d3-.4/Lw,-.4/Lw,-tw/2+.6,tw/2-.6,.03,po(new T.MeshBasicMaterial({map:startTx,transparent:true}),4),2));
   // distance markers
   [25,50,75].forEach(m=>{ const tx=canvasTex(256,128,(g,w,h)=>{ g.fillStyle="#fff"; g.beginPath(); g.roundRect?g.roundRect(8,8,w-16,h-16,24):g.rect(8,8,w-16,h-16); g.fill(); g.fillStyle="#18213a"; g.font="bold 72px 'Arial Black',sans-serif"; g.textAlign="center"; g.textBaseline="middle"; g.fillText(m+" m",w/2,h/2+4); });
-    const sp=new T.Sprite(new T.SpriteMaterial({map:tx})); sp.scale.set(2.4,1.2,1); sp.position.set(L*m/100,1.1,tw/2+1.4); world.add(sp); });
-  // bunting + poles
-  const flagG=new T.ConeGeometry(.28,.6,3); const fcols=["#ff4f8b","#ffb627","#2ec4b6","#7b5cff","#ffffff"];
-  for(let x=-8;x<L+30;x+=1.2){ const f=new T.Mesh(flagG,std(fcols[Math.abs(Math.round(x/1.2))%5])); f.rotation.z=Math.PI; f.position.set(x,4.2-Math.abs(Math.sin(x*.4))*.3,-tw/2-3.2); world.add(f); }
-  // crowd stands (back side)
-  const N=180; const crowdG=new T.CapsuleGeometry(.32,.5,4,8); const crowd=new T.InstancedMesh(crowdG,std("#ffffff"),N);
+    trackAt(m/100,_p,_t); const sp=new T.Sprite(new T.SpriteMaterial({map:tx})); sp.scale.set(3.2,1.6,1); sp.position.set(_p.x+sideX(_t,tw/2+2),1.4,_p.z+sideZ(_t,tw/2+2)); world.add(sp); });
+  // bunting along the left edge
+  const flagG=new T.ConeGeometry(.3,.65,3); const fcols=["#ff4f8b","#ffb627","#2ec4b6","#7b5cff","#ffffff"]; const fm=fcols.map(c=>std(c));
+  for(let k=0,dd=0;dd<Lw;dd+=1.3,k++){ trackAt(dd/Lw,_p,_t); const o=-(tw/2+2.2); const x=_p.x+sideX(_t,o), z=_p.z+sideZ(_t,o); if(!clearOfTrack(x,z,tw/2+1.5)) continue; const f=new T.Mesh(flagG,fm[k%5]); f.rotation.z=Math.PI; f.position.set(x,3.6-Math.abs(Math.sin(k*.5))*.3,z); world.add(f); }
+  // crowd stands on the left
+  const spots=[]; for(let dd=-4;dd<Lw+6;dd+=1.2){ trackAt(dd/Lw,_p,_t); for(let row=0;row<3;row++){ const o=-(tw/2+3.6+row*1.15); const x=_p.x+sideX(_t,o), z=_p.z+sideZ(_t,o); if(clearOfTrack(x,z,tw/2+2.5)) spots.push({x,y:.7+row*.9,z,ph:Math.random()*6}); } }
+  const N=spots.length; const crowd=new T.InstancedMesh(new T.CapsuleGeometry(.36,.5,4,8),std("#ffffff"),N);
   const m=new T.Matrix4(), col=new T.Color(); const cc=["#ff7a59","#ffd166","#06d6a0","#118ab2","#ef476f","#8338ec","#ffffff","#f4a261"];
-  world.userData.crowd=[];
-  for(let k=0;k<N;k++){ const x=-10+(k%60)*1.25+((k/60|0)%2)*.6, row=(k/60|0); const y=.7+row*.9, z=-tw/2-4.6-row*1.1; m.makeTranslation(x,y,z); crowd.setMatrixAt(k,m); crowd.setColorAt(k,col.set(cc[k%cc.length])); world.userData.crowd.push({x,y,z,ph:Math.random()*6}); }
-  crowd.castShadow=true; world.add(crowd); world.userData.crowdMesh=crowd;
-  const stand=new T.Mesh(new T.BoxGeometry(L+60,1.2,4),std("#cfd8e3")); stand.position.set(L/2+10,0.3,-tw/2-5.6); world.add(stand);
-  // trees on the near side
-  const trunk=new T.CylinderGeometry(.15,.2,1,6), crown=new T.IcosahedronGeometry(1,0);
-  for(let x=-12;x<L+40;x+=7){ const t=new T.Group(); const a=new T.Mesh(trunk,std("#8b5a2b")); a.position.y=.5; const b=new T.Mesh(crown,std("#2f8f3a",{flatShading:true})); b.position.y=1.7; b.castShadow=true; t.add(a,b); t.position.set(x+Math.sin(x)*2,0,tw/2+6+Math.cos(x)*1.5); t.scale.setScalar(1+.3*Math.sin(x*1.7)); world.add(t); }
+  spots.forEach((c,k)=>{ m.makeTranslation(c.x,c.y,c.z); crowd.setMatrixAt(k,m); crowd.setColorAt(k,col.set(cc[(k*7)%cc.length])); });
+  crowd.castShadow=true; world.add(crowd); world.userData.crowd=spots; world.userData.crowdMesh=crowd;
+  // trees: right edge + scattered
+  const trunk=new T.CylinderGeometry(.18,.24,1.2,6), crown=new T.IcosahedronGeometry(1.3,0), trM=std("#8b5a2b"), crM=[std("#2f8f3a",{flatShading:true}),std("#3fa34d",{flatShading:true}),std("#25753a",{flatShading:true})];
+  const plant=(x,z,sc,k)=>{ const t=new T.Group(); const a=new T.Mesh(trunk,trM); a.position.y=.6; const b=new T.Mesh(crown,crM[k%3]); b.position.y=2.1; b.castShadow=true; t.add(a,b); t.position.set(x,0,z); t.scale.setScalar(sc); world.add(t); };
+  for(let dd=0,k=0;dd<Lw;dd+=5.5,k++){ trackAt(dd/Lw,_p,_t); const o=tw/2+4+Math.sin(k*2.3)*1.5; const x=_p.x+sideX(_t,o), z=_p.z+sideZ(_t,o); if(clearOfTrack(x,z,tw/2+2.5)) plant(x,z,1+.3*Math.sin(k*1.7),k); }
+  for(let k=0;k<70;k++){ const x=ctr.x+Math.sin(k*12.9898)*90, z=ctr.z+Math.cos(k*78.233)*90; if(clearOfTrack(x,z,tw/2+8)) plant(x,z,1+.5*Math.abs(Math.sin(k)),k); }
   // confetti
-  const CN=220; const conf=new T.InstancedMesh(new T.PlaneGeometry(.18,.1),new T.MeshBasicMaterial({side:T.DoubleSide}),CN);
+  const CN=220; const conf=new T.InstancedMesh(new T.PlaneGeometry(.3,.16),new T.MeshBasicMaterial({side:T.DoubleSide}),CN);
   world.userData.conf={mesh:conf,parts:[],on:false}; for(let k=0;k<CN;k++){ conf.setColorAt(k,col.set(fcols[k%5])); world.userData.conf.parts.push({p:new T.Vector3(0,-10,0),v:new T.Vector3(),r:new T.Euler()}); m.makeTranslation(0,-10,0); conf.setMatrixAt(k,m);} world.add(conf);
 }
 
 function makeRunner(i,laneZ){
   const p=S.players[i], color=COLORS[i];
-  const g=new T.Group(); g.position.set(0,0,laneZ);
+  const g=new T.Group();
   const mat=std(color), dark=std("#18213a"), skin=std(color,{roughness:.4});
   let legLen=.7, bodyY, bodyTop, body;
   if(p.body===0){ body=new T.Mesh(new T.CapsuleGeometry(.55,.45,6,14),mat); legLen=.6; bodyY=legLen+.75; bodyTop=bodyY+.8; }
@@ -822,9 +861,9 @@ function makeRunner(i,laneZ){
   else if(p.hat===4){ const stick=new T.Mesh(new T.CylinderGeometry(.03,.03,.4,6),dark); stick.position.y=.85; prop=new T.Group(); prop.position.y=1.05; const blade=new T.Mesh(new T.BoxGeometry(1.4,.04,.16),std("#ffb627")); prop.add(blade); const blade2=blade.clone(); blade2.rotation.y=Math.PI/2; blade2.material=std("#2ec4b6"); prop.add(blade2); head.add(stick,prop); }
   // word popup
   const wt=canvasTex(512,128,(c,w,h)=>{ c.font="bold 78px 'Arial Black',Impact,sans-serif"; c.textAlign="center"; c.textBaseline="middle"; c.lineWidth=14; c.strokeStyle="#18213a"; c.strokeText((p.word||"VA!")+"!",w/2,h/2); c.fillStyle="#fff"; c.fillText((p.word||"VA!")+"!",w/2,h/2); });
-  const pop=new T.Sprite(new T.SpriteMaterial({map:wt,transparent:true,opacity:0,depthTest:false})); pop.scale.set(3.4,.85,1); pop.position.y=bodyTop+2.1; pop.renderOrder=10; g.add(pop);
+  const pop=new T.Sprite(new T.SpriteMaterial({map:wt,transparent:true,opacity:0,depthTest:false})); pop.scale.set(4.4,1.1,1); pop.position.y=bodyTop+2.1; pop.renderOrder=10; g.add(pop);
   scene.add(g);
-  return {i,g,torso,legs,arms,head,prop,pop,popT:0,squash:0,x:0,v:0,phase:Math.random()*6,hits:0,finish:null,place:0,celebrate:0};
+  return {i,g,lane:laneZ,torso,legs,arms,head,prop,pop,popT:0,squash:0,x:0,v:0,phase:Math.random()*6,hits:0,finish:null,place:0,celebrate:0};
 }
 
 function clearRunners(){ if(!R) return; R.runners.forEach(r=>{ scene.remove(r.g); r.g.traverse(o=>{ if(o.geometry) o.geometry.dispose(); if(o.material){ (Array.isArray(o.material)?o.material:[o.material]).forEach(m=>{ if(m.map) m.map.dispose(); m.dispose(); }); } }); }); }
@@ -836,7 +875,7 @@ function startRace(voice){
   const n=S.count, lanes=[]; for(let k=0;k<n;k++) lanes.push(-2*LANE + LANE/2 + LANE*(k + (4-n)/2));
   const runners=lanes.map((z,i)=>makeRunner(i,z));
   const k=2.0, d=L/S.len;
-  R={runners,phase:"count",t0:0,tGo:0,voice,impulse:d*k,decay:k,seg:new Array(n).fill(0),firstFinish:0,places:0,cam:new T.Vector3(-6,6,14)};
+  R={runners,phase:"count",t0:0,tGo:0,voice,impulse:d*k,decay:k,seg:new Array(n).fill(0),firstFinish:0,places:0,cam:null,look:null};
   const conf=world.userData.conf; conf.on=false; conf.parts.forEach(p=>p.p.set(0,-10,0));
   // HUD
   const bars=$("#bars"); bars.innerHTML="";
@@ -877,7 +916,7 @@ function hit(i,n){
 
 function finishRunner(r){
   r.finish=(performance.now()-R.tGo)/1000; r.place=++R.places; r.celebrate=1;
-  if(r.place===1){ R.firstFinish=performance.now(); const conf=world.userData.conf; conf.on=true; conf.parts.forEach(p=>{ p.p.set(L+(Math.random()-.5)*2,5+Math.random()*2,(Math.random()-.5)*8); p.v.set((Math.random()-.5)*4,Math.random()*4,(Math.random()-.5)*4); });
+  if(r.place===1){ R.firstFinish=performance.now(); const conf=world.userData.conf; conf.on=true; conf.parts.forEach(p=>{ const F=world.userData.finish; p.p.set(F.x+(Math.random()-.5)*8,6+Math.random()*3,F.z+(Math.random()-.5)*8); p.v.set((Math.random()-.5)*4,Math.random()*4,(Math.random()-.5)*4); });
     [523,659,784,1046].forEach((f,k)=>setTimeout(()=>tone(f,.25,"square",.09),k*130)); }
   else tone(660,.2,"triangle",.08,1.3);
 }
@@ -886,10 +925,10 @@ function loop(){
   raf=requestAnimationFrame(loop);
   const dt=Math.min(.05,clock.getDelta()), now=performance.now(), tsec=now/1000;
   if(R){
-    let minX=1e9,maxX=-1e9;
+    const box=new T.Box3(), avgT=new T.Vector3(); let lead=null;
     R.runners.forEach((r,k)=>{
       if(R.phase==="go" && !r.finish){ r.x+=r.v*dt; r.v*=Math.exp(-R.decay*dt); if(r.x>=L) finishRunner(r); }
-      else if(r.finish){ r.x+=r.v*dt; r.v*=Math.exp(-3*dt); }
+      else if(r.finish){ r.x=Math.min(r.x+r.v*dt, L*(1+4/Lw)); r.v*=Math.exp(-3*dt); }
       const sp=Math.min(1,r.v/6);
       r.phase+=dt*(4+r.v*2.2);
       const sw=Math.sin(r.phase)*(.15+sp*.9);
@@ -899,28 +938,34 @@ function loop(){
       r.torso.scale.set(1/sq,sq,1/sq);
       r.torso.rotation.z=-sp*.35;
       let y=Math.abs(Math.sin(r.phase))*(.05+sp*.35);
-      if(r.celebrate){ y+=Math.max(0,Math.sin(tsec*7))*.8; r.g.rotation.y=Math.sin(tsec*3)*.4; }
-      r.g.position.x=r.x; r.g.position.y=y;
+      trackAt(r.x/L,_p,_t);
+      r.g.position.set(_p.x+sideX(_t,r.lane), y, _p.z+sideZ(_t,r.lane));
+      r.g.rotation.y=Math.atan2(-_t.z,_t.x);
+      if(r.celebrate){ r.g.position.y+=Math.max(0,Math.sin(tsec*7))*.8; r.g.rotation.y+=Math.sin(tsec*3)*.5; }
+      box.expandByPoint(r.g.position); avgT.add(_t); if(!lead||r.x>lead.x) lead=r;
       r.head.lookAt(camera.position);
       r.head.rotation.z+=Math.sin(r.phase*.5)*.12*sp;
       if(r.prop) r.prop.rotation.y+=dt*(2+r.v*6);
       if(r.popT>0){ r.popT=Math.max(0,r.popT-dt*1.4); r.pop.material.opacity=Math.min(1,r.popT*2); r.pop.position.y=(r.pop.userData.baseY??(r.pop.userData.baseY=r.pop.position.y))+(1-r.popT)*1.2; } else r.pop.material.opacity=0;
       if(r.fill) r.fill.style.width=Math.min(100,r.x/L*100)+"%";
-      minX=Math.min(minX,r.x); maxX=Math.max(maxX,r.x);
     });
-    // camera
-    const spread=Math.min(maxX-minX,40), cx=(minX+maxX)/2+1.5;
-    const vh=Math.tan(T.MathUtils.degToRad(camera.fov/2)), hh=vh*camera.aspect;
-    const needW=spread/2+3.5, needH=5.5;
-    const D=Math.max(needW/hh, needH/vh, 9);
-    let target, look;
-    if(camera.aspect<1){ // portrait phone: chase cam from behind-side, the race runs into depth
-      target=new T.Vector3(minX-7-spread*.08, 4.6, 6.2); look=new T.Vector3(Math.max(maxX,minX+5)+3, 1.2, -.3);
-    } else { target=new T.Vector3(cx-D*.18, D*.42, D*.92); look=new T.Vector3(cx,1.6,-.5); }
-    R.cam.lerp(target,1-Math.exp(-dt*3));
-    R.look = R.look ? R.look.lerp(look,1-Math.exp(-dt*3)) : look;
+    // bird's-eye camera: frame every runner plus a bit of track ahead of the leader
+    trackAt(lead.x/L+6/Lw,_p,_t); box.expandByPoint(_p);
+    const c=box.getCenter(new T.Vector3()); const half=box.getSize(new T.Vector3()).multiplyScalar(.5);
+    avgT.y=0; if(avgT.lengthSq()<1e-6) avgT.set(1,0,0); avgT.normalize();
+    const tanV=Math.tan(T.MathUtils.degToRad(camera.fov/2)), tanH=tanV*camera.aspect;
+    // camera "up" on screen follows the running direction, so the race always moves up the screen
+    const along=Math.abs(half.x*avgT.x)+Math.abs(half.z*avgT.z), across=Math.abs(half.x*avgT.z)+Math.abs(half.z*avgT.x);
+    const h=Math.max(16,(along+4)/tanV*1.15,(across+4)/tanH*1.15);
+    const target=new T.Vector3(c.x-avgT.x*h*.3, h, c.z-avgT.z*h*.3), look=new T.Vector3(c.x+avgT.x*1.5,0,c.z+avgT.z*1.5);
+    if(!R.cam){ R.cam=target.clone(); R.look=look.clone(); }
+    const kk=1-Math.exp(-dt*2.2); R.cam.lerp(target,kk); R.look.lerp(look,kk);
     camera.position.copy(R.cam); camera.lookAt(R.look);
-    sun.position.set(cx+10,25,18); sun.target.position.set(cx,0,0);
+    const ch=R.cam.y; const nf=Math.max(.5,ch*.25); if(Math.abs(camera.near-nf)>1){ camera.near=nf; camera.far=ch*4+200; camera.updateProjectionMatrix(); }
+    // when the camera climbs to fit a spread-out race, the runners grow so nobody turns into a dot
+    const rs=Math.min(2.4,Math.max(1,ch/30)); R.runners.forEach(r=>r.g.scale.setScalar(rs));
+    sun.position.set(c.x+14,40+ch*.3,c.z+20); sun.target.position.copy(c);
+    const sc=sun.shadow.camera, ext=Math.max(34,ch*.7); if(Math.abs(sc.right-ext)>4){ sc.left=-ext; sc.right=ext; sc.top=ext; sc.bottom=-ext; sc.far=140+ch; sc.updateProjectionMatrix(); }
     // end condition
     if(R.phase==="go"){ const all=R.runners.every(r=>r.finish); if(all || (R.firstFinish && now-R.firstFinish>12000)){ R.phase="done"; setTimeout(showResults,all?1800:300); } }
   }
@@ -929,7 +974,7 @@ function loop(){
   for(let k=0;k<cr.length;k++){ const c=cr[k]; m4.makeTranslation(c.x,c.y+Math.max(0,Math.sin(tsec*(4+ex*8)+c.ph))*(.05+ex*.35),c.z); cm.setMatrixAt(k,m4); }
   cm.instanceMatrix.needsUpdate=true;
   // confetti
-  const conf=world.userData.conf; if(conf.on){ conf.parts.forEach((p,k)=>{ p.v.y-=4*dt; p.v.multiplyScalar(.99); p.p.addScaledVector(p.v,dt); if(p.p.y<0){ p.p.y=6+Math.random()*2; p.v.set((Math.random()-.5)*4,Math.random()*2,(Math.random()-.5)*4);} p.r.x+=dt*5; p.r.y+=dt*3; tmpO.position.copy(p.p); tmpO.rotation.copy(p.r); tmpO.updateMatrix(); conf.mesh.setMatrixAt(k,tmpO.matrix); }); conf.mesh.instanceMatrix.needsUpdate=true; }
+  const conf=world.userData.conf; if(conf.on){ conf.parts.forEach((p,k)=>{ p.v.y-=4*dt; p.v.multiplyScalar(.99); p.p.addScaledVector(p.v,dt); if(p.p.y<0){ p.p.y=7+Math.random()*2; p.v.set((Math.random()-.5)*4,Math.random()*2,(Math.random()-.5)*4);} p.r.x+=dt*5; p.r.y+=dt*3; tmpO.position.copy(p.p); tmpO.rotation.copy(p.r); tmpO.updateMatrix(); conf.mesh.setMatrixAt(k,tmpO.matrix); }); conf.mesh.instanceMatrix.needsUpdate=true; }
   renderer.render(scene,camera);
 }
 const tmpM = T ? new T.Matrix4() : null, tmpO = T ? new T.Object3D() : null;
